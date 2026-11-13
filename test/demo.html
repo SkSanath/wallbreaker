@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Wallbreaker test page</title>
+<script>
+  // Minimal chrome.* shim so the extension scripts can run on a plain page.
+  // Set ?off=1 in the URL to run the page WITHOUT Wallbreaker for comparison.
+  window.WB_TEST_OFF = /[?&]off=1/.test(location.search);
+  if (!window.chrome || !chrome.runtime || !chrome.runtime.id) {
+    window.chrome = {
+      storage: { local: { get: () => Promise.resolve({}) , set: () => Promise.resolve() }, onChanged: { addListener() {} } },
+      runtime: { sendMessage: (m) => { (window.__wbMsgs = window.__wbMsgs || []).push(m); return Promise.resolve(); }, onMessage: { addListener() {} } }
+    };
+  }
+  if (!window.WB_TEST_OFF) {
+    document.write('<script src="../content/main-world.js"><\/script><script src="../shared/defaults.js"><\/script><script src="../content/cleaner.js"><\/script>');
+  }
+</script>
+<style>
+  body { font: 15px system-ui, sans-serif; margin: 0; background: #111; color: #eee; }
+  .hero { padding: 40px; height: 140vh; background: linear-gradient(#333, #111); }
+  #results li { margin: 4px 0; }
+  .adsbox { height: 1px; }
+</style>
+</head>
+<body>
+<div class="hero" id="content">
+  <h1>Demo streaming site</h1>
+  <p>This page runs four typical adblock-detection checks, then shows a wall + toast if any of them fires.</p>
+  <ul id="results"></ul>
+</div>
+
+<script>
+  const results = document.getElementById('results');
+  const report = (name, detected) => {
+    const li = document.createElement('li');
+    li.textContent = `${name}: ${detected ? 'BLOCKER DETECTED' : 'passed'}`;
+    li.dataset.detected = detected;
+    results.appendChild(li);
+  };
+  let detected = false;
+  const checks = [];
+
+  // 1. Bait element hidden by a cosmetic filter
+  checks.push(new Promise((res) => {
+    const bait = document.createElement('div');
+    bait.className = 'adsbox pub_300x250';
+    bait.innerHTML = '&nbsp;';
+    bait.style.display = 'none'; // simulate uBlock hiding it
+    document.body.appendChild(bait);
+    setTimeout(() => { const d = bait.offsetHeight === 0; report('Bait element', d); res(d); }, 100);
+  }));
+
+  // 2. DNS-blocked ad script (host does not resolve)
+  checks.push(new Promise((res) => {
+    const s = document.createElement('script');
+    s.src = 'https://ads.invalid/pagead/ads.js';
+    s.onload = () => { report('Ad script (DNS)', false); res(false); };
+    s.onerror = () => { report('Ad script (DNS)', true); res(true); };
+    document.head.appendChild(s);
+  }));
+
+  // 3. fetch() probe to an ad network that is blocked
+  checks.push(fetch('https://pagead2.googlesyndication.invalid/pagead/js/adsbygoogle.js', { mode: 'no-cors' })
+    .then(() => { report('fetch() probe', false); return false; },
+          () => { report('fetch() probe', true); return true; }));
+
+  // 4. Detached image pixel
+  checks.push(new Promise((res) => {
+    const img = new Image();
+    img.onload = () => { report('Ad pixel (Image)', false); res(false); };
+    img.onerror = () => { report('Ad pixel (Image)', true); res(true); };
+    img.src = 'https://ads.invalid/banner/ad.gif';
+  }));
+
+  Promise.all(checks).then((r) => {
+    detected = r.some(Boolean);
+    window.__detected = detected;
+    // Always show the wall too, so the DOM cleaner can be tested even when spoofing works.
+    showWall();
+  });
+
+  function showWall() {
+    document.body.style.overflow = 'hidden';
+    document.getElementById('content').style.filter = 'blur(4px)';
+    const back = document.createElement('div');
+    back.className = 'backdrop';
+    back.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:9998';
+    const wrap = document.createElement('div');
+    wrap.style.cssText = 'position:fixed;inset:0;display:flex;align-items:center;justify-content:center;z-index:9999';
+    wrap.innerHTML = '<div style="background:#fff;color:#222;padding:30px;border-radius:12px;max-width:420px;text-align:center">' +
+      '<h2 style="color:#d33">AdBlock <span>Detected</span></h2><p>It looks like you’re using an AdBlocker or DNS-based ad blocker.<br>' +
+      'Please disable it and refresh the page to continue using our website.</p><button>Refresh Page</button></div>';
+    const toast = document.createElement('div');
+    toast.style.cssText = 'position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:#c00;color:#fff;padding:8px 14px;border-radius:6px;z-index:9999';
+    toast.textContent = '⚠ AdBlock / DNS Blocking detected. Please disable to continue.';
+    document.body.append(back, wrap, toast);
+  }
+</script>
+</body>
+</html>

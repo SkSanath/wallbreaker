@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Wallbreaker</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <img src="../icons/icon32.png" alt="" width="24" height="24">
+      <div>
+        <h1>Wallbreaker</h1>
+        <p id="globalState">Protection on</p>
+      </div>
+    </div>
+    <label class="switch" title="Turn Wallbreaker on/off everywhere">
+      <input type="checkbox" id="masterToggle">
+      <span></span>
+    </label>
+  </header>
+
+  <section class="site card">
+    <div class="site-row">
+      <div class="site-info">
+        <span class="label">Current site</span>
+        <strong id="siteHost">—</strong>
+      </div>
+      <span class="pill" id="sitePill">Active</span>
+    </div>
+    <label class="row-toggle">
+      <span>Enabled on this site</span>
+      <span class="switch small"><input type="checkbox" id="siteToggle"><span></span></span>
+    </label>
+  </section>
+
+  <section class="stats">
+    <div class="tile"><b id="statRemoved">0</b><span>Walls removed<br>(this tab)</span></div>
+    <div class="tile"><b id="statSpoofed">0</b><span>Detections<br>fooled (tab)</span></div>
+    <div class="tile"><b id="statTotal">0</b><span>All-time<br>total</span></div>
+  </section>
+
+  <section class="actions">
+    <button id="btnClean" class="primary">Clean page now</button>
+    <button id="btnPick">Pick element to remove</button>
+    <button id="btnReload">Reload page</button>
+  </section>
+
+  <details class="card modules" id="modulesBox">
+    <summary>Protection modules</summary>
+    <div id="moduleList"></div>
+  </details>
+
+  <div class="hint" id="reloadHint" hidden>
+    Settings changed. <button id="hintReload" class="link">Reload page</button> to fully apply.
+  </div>
+
+  <p class="msg" id="msg" role="status"></p>
+
+  <footer>
+    <button id="btnDashboard" class="link">Open dashboard →</button>
+  </footer>
+
+  <script src="../shared/defaults.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

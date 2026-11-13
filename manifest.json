@@ -1,0 +1,29 @@
+{
+  "manifest_version": 3,
+  "name": "Wallbreaker - Anti-Adblock Wall Remover",
+  "short_name": "Wallbreaker",
+  "version": "1.0.0",
+  "description": "Removes \"AdBlock detected\" walls, fakes blocked ad requests (incl. DNS blocking) and restores scrolling. Includes a control dashboard.",
+  "permissions": ["storage", "scripting"],
+  "host_permissions": ["<all_urls>"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup/popup.html",
+    "default_title": "Wallbreaker",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "options_page": "dashboard/dashboard.html",
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}

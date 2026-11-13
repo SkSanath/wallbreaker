@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Wallbreaker Dashboard</title>
+  <link rel="stylesheet" href="dashboard.css">
+</head>
+<body>
+  <aside class="sidebar">
+    <div class="brand">
+      <img src="../icons/icon48.png" alt="" width="32" height="32">
+      <div><strong>Wallbreaker</strong><span>Control dashboard</span></div>
+    </div>
+    <nav>
+      <a href="#overview" class="active">Overview</a>
+      <a href="#modules">Protection modules</a>
+      <a href="#keywords">Detection keywords</a>
+      <a href="#rules">Element rules</a>
+      <a href="#sites">Disabled sites</a>
+      <a href="#adhosts">Ad hosts</a>
+      <a href="#activity">Activity log</a>
+      <a href="#backup">Backup &amp; reset</a>
+    </nav>
+    <label class="master">
+      <span><b>Protection</b><small id="masterLabel">On everywhere</small></span>
+      <span class="switch"><input type="checkbox" id="masterToggle"><span></span></span>
+    </label>
+  </aside>
+
+  <main>
+    <section id="overview">
+      <h2>Overview</h2>
+      <div class="tiles">
+        <div class="tile"><span>Walls &amp; banners removed</span><b id="tRemoved">0</b></div>
+        <div class="tile"><span>Detections fooled</span><b id="tSpoofed">0</b></div>
+        <div class="tile"><span>Sites protected</span><b id="tSites">0</b></div>
+        <div class="tile"><span>Custom rules</span><b id="tRules">0</b></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h3>Top sites</h3><button class="ghost" id="btnClearStats">Reset stats</button></div>
+        <table class="table" id="topSites">
+          <thead><tr><th>Site</th><th class="num">Removed</th><th class="num">Fooled</th><th>Last seen</th><th></th></tr></thead>
+          <tbody></tbody>
+        </table>
+        <p class="empty" id="topSitesEmpty">No activity yet. Visit a site with an adblock wall.</p>
+      </div>
+      <div class="card">
+        <h3>General</h3>
+        <label class="row"><span>Show counter on toolbar icon<small>Number of walls removed + detections fooled on the current tab.</small></span>
+          <span class="switch"><input type="checkbox" id="showBadge"><span></span></span></label>
+      </div>
+    </section>
+
+    <section id="modules">
+      <h2>Protection modules</h2>
+      <p class="lead"><b>Page</b> modules run inside the website before its own scripts and stop detection from firing at all. <b>DOM</b> modules clean up any wall that still appears. Page-module changes apply after a page reload.</p>
+      <div class="module-grid" id="moduleGrid"></div>
+    </section>
+
+    <section id="keywords">
+      <h2>Detection keywords</h2>
+      <p class="lead">A pop-up or banner is removed when its text contains any of these phrases (case-insensitive). Keep phrases specific so normal articles about ad blockers are not touched.</p>
+      <div class="card">
+        <form class="add" id="kwForm">
+          <input id="kwInput" placeholder='e.g. "please turn off your blocker"' autocomplete="off">
+          <button type="submit">Add keyword</button>
+        </form>
+        <div class="chips" id="kwList"></div>
+        <div class="card-foot"><button class="ghost" id="kwReset">Restore default keywords</button></div>
+      </div>
+    </section>
+
+    <section id="rules">
+      <h2>Element rules</h2>
+      <p class="lead">CSS selectors that are always removed on a site. Rules are created automatically when you use <b>Pick element to remove</b> in the popup. Use <code>*</code> as the site to apply a rule everywhere.</p>
+      <div class="card">
+        <form class="add" id="ruleForm">
+          <input id="ruleHost" placeholder="site, e.g. example.com or *" autocomplete="off">
+          <input id="ruleSel" placeholder="CSS selector, e.g. #adblock-modal" autocomplete="off" class="grow">
+          <button type="submit">Add rule</button>
+        </form>
+        <p class="error" id="ruleError" hidden></p>
+        <div id="ruleList"></div>
+        <p class="empty" id="ruleEmpty">No custom rules yet.</p>
+      </div>
+    </section>
+
+    <section id="sites">
+      <h2>Disabled sites</h2>
+      <p class="lead">Wallbreaker does nothing on these sites (subdomains included). Useful if a site breaks.</p>
+      <div class="card">
+        <form class="add" id="siteForm">
+          <input id="siteInput" placeholder="example.com" autocomplete="off">
+          <button type="submit">Disable on site</button>
+        </form>
+        <p class="error" id="siteError" hidden></p>
+        <div class="chips" id="siteList"></div>
+        <p class="empty" id="siteEmpty">Active on all sites.</p>
+      </div>
+    </section>
+
+    <section id="adhosts">
+      <h2>Extra ad hosts</h2>
+      <p class="lead">Requests to these domains are treated as ad requests: if they fail (blocked by your ad blocker or DNS), the site is told they succeeded. Common ad networks are built in; add ones a specific site uses for its check.</p>
+      <div class="card">
+        <form class="add" id="hostForm">
+          <input id="hostInput" placeholder="ads.example-network.com" autocomplete="off">
+          <button type="submit">Add host</button>
+        </form>
+        <p class="error" id="hostError" hidden></p>
+        <div class="chips" id="hostList"></div>
+        <p class="empty" id="hostEmpty">No extra hosts.</p>
+      </div>
+    </section>
+
+    <section id="activity">
+      <h2>Activity log</h2>
+      <div class="card">
+        <div class="card-head">
+          <input id="logFilter" placeholder="Filter by site…" autocomplete="off">
+          <button class="ghost" id="btnClearLog">Clear log</button>
+        </div>
+        <table class="table" id="logTable">
+          <thead><tr><th>Time</th><th>Site</th><th>Action</th><th>Detail</th></tr></thead>
+          <tbody></tbody>
+        </table>
+        <p class="empty" id="logEmpty">Nothing logged yet.</p>
+      </div>
+    </section>
+
+    <section id="backup">
+      <h2>Backup &amp; reset</h2>
+      <div class="card row-actions">
+        <button id="btnExport">Export settings</button>
+        <label class="button">Import settings<input type="file" id="importFile" accept="application/json,.json" hidden></label>
+        <button class="danger" id="btnReset">Reset everything</button>
+      </div>
+      <p class="msg" id="backupMsg" role="status"></p>
+    </section>
+  </main>
+
+  <div class="toast" id="toast" role="status" hidden></div>
+
+  <script src="../shared/defaults.js"></script>
+  <script src="dashboard.js"></script>
+</body>
+</html>
