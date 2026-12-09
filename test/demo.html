@@ -10,7 +10,13 @@
   if (!window.chrome || !chrome.runtime || !chrome.runtime.id) {
     window.chrome = {
       storage: { local: { get: () => Promise.resolve({}) , set: () => Promise.resolve() }, onChanged: { addListener() {} } },
-      runtime: { sendMessage: (m) => { (window.__wbMsgs = window.__wbMsgs || []).push(m); return Promise.resolve(); }, onMessage: { addListener() {} } }
+      runtime: {
+        sendMessage: (m) => {
+          (window.__wbMsgs = window.__wbMsgs || []).push(m);
+          return Promise.resolve(m && m.type === 'wb:addRule' ? { ok: true } : undefined);
+        },
+        onMessage: { addListener() {} }
+      }
     };
   }
   if (!window.WB_TEST_OFF) {

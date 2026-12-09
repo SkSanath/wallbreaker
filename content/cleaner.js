@@ -9,7 +9,12 @@
   const WB = globalThis.WB;
   const EVT_CFG = 'wb:cfg:7f3a';
   const EVT_HIT = 'wb:hit:7f3a';
-  const HOST = location.hostname.toLowerCase().replace(/^www\./, '');
+  const SPOOF_KINDS = new Set(WB.SPOOF_KINDS);
+  const MAX_SPOOF_BATCH = 50;
+  const MAX_SPOOF_TOTAL = 300;
+  const MAX_REMOVED_BATCH = 50;
+  const rawHost = location.hostname.toLowerCase().replace(/^www\./, '');
+  const HOST = WB.isSafeKey(rawHost) ? rawHost : '';
   const IS_TOP = window === window.top;
 
   let S = WB.mergeSettings(null);
@@ -28,17 +33,26 @@
   }
   let removedQ = [], removedT = null;
   function reportRemoved(kind, label) {
-    removedQ.push({ kind, label });
+    if (removedQ.length >= MAX_REMOVED_BATCH) return;
+    removedQ.push({ kind, label: String(label || '').slice(0, 160) });
     if (!removedT) removedT = setTimeout(() => {
       removedT = null;
       const items = removedQ; removedQ = [];
       send({ type: 'wb:removed', host: HOST, items });
     }, 400);
   }
-  let spoofQ = [], spoofT = null;
+  let spoofQ = [], spoofT = null, spoofTotal = 0;
   document.addEventListener(EVT_HIT, (e) => {
-    if (!active) return;
-    try { spoofQ.push(JSON.parse(e.detail)); } catch (_) { return; }
+    if (!active || spoofTotal >= MAX_SPOOF_TOTAL || spoofQ.length >= MAX_SPOOF_BATCH) return;
+    if (typeof e.detail !== 'string' || e.detail.length > 2048) return;
+    let raw;
+    try { raw = JSON.parse(e.detail); } catch (_) { return; }
+    if (!WB.isPlainObject(raw) || !SPOOF_KINDS.has(raw.kind)) return;
+    spoofTotal++;
+    spoofQ.push({
+      kind: raw.kind,
+      url: typeof raw.url === 'string' ? raw.url.slice(0, 160) : ''
+    });
     if (!spoofT) spoofT = setTimeout(() => {
       spoofT = null;
       const items = spoofQ; spoofQ = [];
@@ -55,7 +69,7 @@
         stubLibraries: m.stubLibraries,
         spoofNetwork: m.spoofNetwork,
         spoofBait: m.spoofBait,
-        extraAdHosts: S.extraAdHosts
+        extraAdHosts: active && m.spoofNetwork ? S.extraAdHosts : []
       })
     }));
   }
@@ -129,11 +143,13 @@
       if (!p || handled.has(p) || p.closest('script,style,noscript,template,textarea,[contenteditable],[data-wb-ui]')) return;
       let k = matchKeyword(textNode.data);
       let el = p;
-      // Phrase split across tags, e.g. "AdBlock <b>Detected</b>": test small ancestors.
+      // Phrase split across tags, e.g. "AdBlock <b>Detected</b>" or hidden decoy spans: test visible text on small ancestors.
       if (!k && TRIGGER_RE.test(textNode.data)) {
-        for (let a = p.parentElement, i = 0; a && i < 3 && !k; a = a.parentElement, i++) {
+        for (let a = p, i = 0; a && i < 4 && !k; a = a.parentElement, i++) {
+          if (a === document.body || a === document.documentElement) break;
           if ((a.textContent || '').length > 800) break;
-          k = matchKeyword(a.textContent); el = a;
+          k = (a.innerText ? matchKeyword(a.innerText) : null) || matchKeyword(a.textContent || '');
+          el = a;
         }
       }
       if (k) out.push([el, k]);
@@ -312,11 +328,9 @@
     return parts.join(' > ');
   }
   async function saveRule(sel) {
-    const { settings } = await chrome.storage.local.get('settings');
-    const s = WB.mergeSettings(settings);
-    const list = s.customRules[HOST] || (s.customRules[HOST] = []);
-    if (!list.includes(sel)) list.push(sel);
-    await chrome.storage.local.set({ settings: s });
+    const res = await chrome.runtime.sendMessage({ type: 'wb:addRule', selector: sel });
+    if (!res || res.ok !== true) throw new Error((res && res.error) || 'Failed to save rule');
+    return res;
   }
   function toast(text) {
     const t = document.createElement('div');
