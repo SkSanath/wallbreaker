@@ -542,6 +542,15 @@ async function runTests() {
     assertEq(removedMsgs.length, 1, 'sent wb:removed message for shadow DOM wall');
     assertEq(removedMsgs[0].items[0].kind, 'wall', 'classified large shadow DOM modal as wall');
 
+    // Simulate Admiral re-inserting the exact same element reference into body
+    hostRemoved = false;
+    admiralHost.isConnected = true;
+    moCallback([{ type: 'childList', addedNodes: [admiralHost] }]);
+    const retryFlush = scheduledTimers.filter((t) => !t.cleared && t.ms === 60);
+    assert(retryFlush.length >= 2, 'scheduled flush for re-inserted modal');
+    retryFlush[retryFlush.length - 1].fn();
+    assertEq(hostRemoved, true, 're-inserted modal element removed again without being skipped by handled');
+
     globalThis.window = oldWin;
     globalThis.document = oldDoc;
     globalThis.location = oldLoc;

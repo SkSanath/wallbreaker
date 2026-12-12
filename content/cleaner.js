@@ -24,6 +24,8 @@
   let pageRemoved = 0;
   let observer = null;
   const handled = new WeakSet();
+  const killCounts = new WeakMap();
+  const MAX_KILL_RETRIES = 20;
 
   const stripInvisible = (t) => String(t).replace(/[\u200b-\u200f\u00ad\ufeff]/g, '');
   const norm = (t) => stripInvisible(t).toLowerCase().replace(/[‘’ʼ]/g, "'").replace(/\s+/g, ' ');
@@ -153,17 +155,31 @@
   const hasMedia = (el) => !!el.querySelector('video, canvas, iframe[src*="player"], iframe[allowfullscreen]');
   const isOurs = (el) => el.closest && el.closest('[data-wb-ui]');
 
-  function kill(el, kind, label) {
-    if (!el || handled.has(el) || isOurs(el) || el === document.body || el === document.documentElement) return false;
-    handled.add(el);
+  function isSuppressed(el) {
+    if (!el) return true;
     if (S.modules.softHide) {
+      return handled.has(el) && !!el.style && el.style.display === 'none' && el.style.visibility === 'hidden';
+    }
+    return (killCounts.get(el) || 0) >= MAX_KILL_RETRIES;
+  }
+
+  function kill(el, kind, label) {
+    if (!el || isSuppressed(el) || isOurs(el) || el === document.body || el === document.documentElement) return false;
+    const isSoft = S.modules.softHide;
+    const n = killCounts.get(el) || 0;
+    killCounts.set(el, n + 1);
+    const first = !handled.has(el);
+    handled.add(el);
+    if (isSoft) {
       el.style.setProperty('display', 'none', 'important');
       el.style.setProperty('visibility', 'hidden', 'important');
     } else {
       try { el.remove(); } catch (_) { el.style.setProperty('display', 'none', 'important'); }
     }
-    pageRemoved++;
-    reportRemoved(kind, label);
+    if (first) {
+      pageRemoved++;
+      reportRemoved(kind, label);
+    }
     return true;
   }
 
@@ -174,7 +190,7 @@
     if (!root || depth > 10) return out;
     const check = (textNode) => {
       const p = textNode.parentElement;
-      if (!p || handled.has(p) || p.closest('script,style,noscript,template,textarea,[contenteditable],[data-wb-ui]')) return;
+      if (!p || isSuppressed(p) || p.closest('script,style,noscript,template,textarea,[contenteditable],[data-wb-ui]')) return;
       let k = matchKeyword(textNode.data);
       let el = p;
       // Phrase split across tags, e.g. "AdBlock <b>Detected</b>" or hidden decoy spans: test visible text on small ancestors.
@@ -197,7 +213,7 @@
     if (typeof root.querySelectorAll === 'function') {
       const hosts = root.nodeType === 1 ? [root, ...root.querySelectorAll('*')] : [...root.querySelectorAll('*')];
       for (const host of hosts) {
-        if (handled.has(host) || isOurs(host)) continue;
+        if (isSuppressed(host) || isOurs(host)) continue;
         const sr = getShadowRoot(host);
         if (!sr || seen.has(sr)) continue;
         seen.add(sr);
@@ -239,7 +255,7 @@
     const vw = innerWidth, vh = innerHeight;
     const els = [document.body, ...activeShadowRoots()].flatMap(queryShallow);
     for (const el of els) {
-      if (handled.has(el) || isOurs(el) || /^(SCRIPT|STYLE|LINK|META|NOSCRIPT)$/.test(el.tagName)) continue;
+      if (isSuppressed(el) || isOurs(el) || /^(SCRIPT|STYLE|LINK|META|NOSCRIPT)$/.test(el.tagName)) continue;
       const cs = getComputedStyle(el);
       if (cs.position !== 'fixed' && cs.position !== 'absolute') continue;
       if (cs.display === 'none') continue;
@@ -334,12 +350,13 @@
           });
         } else if (m.type === 'characterData') {
           if (m.target.parentNode) schedule(m.target.parentNode);
-        } else if (wallFound && (m.target === document.body || m.target === document.documentElement)) {
-          schedule(null);
+        } else if (m.type === 'attributes' && wallFound) {
+          if (m.target === document.body || m.target === document.documentElement) schedule(null);
+          else if (handled.has(m.target)) schedule(m.target);
         }
       }
     });
-    observer.observe(document.documentElement, {
+    observer.observe(document.documentElement || document, {
       childList: true, subtree: true, characterData: true,
       attributes: true, attributeFilter: ['style', 'class']
     });
@@ -424,6 +441,7 @@
       const el = target;
       end();
       handled.delete(el);
+      killCounts.delete(el);
       kill(el, 'picked', sel);
       saveRule(sel).then(() => toast('Removed. Rule saved for ' + HOST + ': ' + sel), () => toast('Removed: ' + sel));
     };
