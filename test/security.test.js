@@ -259,6 +259,17 @@ async function runTests() {
     assert(settings.keywords.includes('allow ads on'), 'allow ads on keyword backfilled');
   }
 
+  // 4d. syncScripts registers content scripts with matchOriginAsFallback: true
+  {
+    localStore._reset();
+    registeredScripts = [];
+    await localStore.set({ settings: WB.sanitizeSettings({ enabled: true }) });
+    await dispatchBgMessage({ type: 'wb:resync' }, EXT_SENDER);
+    assertEq(registeredScripts.length, 2, 'registered main and cleaner content scripts');
+    assert(registeredScripts.every((s) => s.matchOriginAsFallback === true && s.allFrames === true),
+      'content scripts register with matchOriginAsFallback and allFrames');
+  }
+
   // 5. content/cleaner.js EVT_HIT validation and config minimization in simulated DOM
   {
     const docListeners = {};
@@ -375,6 +386,174 @@ async function runTests() {
     globalThis.MutationObserver = oldMO;
     globalThis.setTimeout = oldSetTimeout;
     globalThis.clearTimeout = oldClearTimeout;
+    globalThis.chrome.runtime.sendMessage = oldSend;
+  }
+
+  // 6. content/cleaner.js Shadow DOM traversal (closed shadowRoot) & zero-width stripping
+  {
+    const observedTargets = [];
+    const oldWin = globalThis.window;
+    const oldDoc = globalThis.document;
+    const oldLoc = globalThis.location;
+    const oldCE = globalThis.CustomEvent;
+    const oldMO = globalThis.MutationObserver;
+    const oldNF = globalThis.NodeFilter;
+    const oldGCS = globalThis.getComputedStyle;
+    const oldIW = globalThis.innerWidth;
+    const oldIH = globalThis.innerHeight;
+    const oldSetTimeout = globalThis.setTimeout;
+    const oldClearTimeout = globalThis.clearTimeout;
+    const oldDom = globalThis.chrome.dom;
+    const oldSend = globalThis.chrome.runtime.sendMessage;
+
+    const scheduledTimers = [];
+    let nextTimerId = 1;
+    globalThis.setTimeout = (fn, ms) => {
+      const id = nextTimerId++;
+      scheduledTimers.push({ id, fn, ms, cleared: false });
+      return id;
+    };
+    globalThis.clearTimeout = (id) => {
+      const t = scheduledTimers.find((x) => x.id === id);
+      if (t) t.cleared = true;
+    };
+
+    const sentMsgs = [];
+    globalThis.chrome.runtime.sendMessage = async (m) => {
+      sentMsgs.push(m);
+      return { ok: true };
+    };
+
+    let moCallback = null;
+    globalThis.MutationObserver = function MutationObserver(cb) {
+      moCallback = cb;
+      this.observe = (target) => { observedTargets.push(target); };
+      this.disconnect = () => {};
+    };
+    globalThis.NodeFilter = { SHOW_TEXT: 4, FILTER_ACCEPT: 1, FILTER_SKIP: 3 };
+    globalThis.CustomEvent = function CustomEvent(type, init) {
+      this.type = type;
+      this.detail = init ? init.detail : undefined;
+    };
+    globalThis.innerWidth = 1280;
+    globalThis.innerHeight = 800;
+
+    // Build mock closed shadow DOM modal: <div id="admiral-host" (fixed)> -> #closed-shadow -> <p>text</p>
+    let hostRemoved = false;
+    const bodyEl = { nodeType: 1, tagName: 'BODY', style: { setProperty() {} }, querySelectorAll: () => [] };
+    const docEl = { nodeType: 1, tagName: 'HTML', style: { setProperty() {} }, appendChild() {} };
+    const admiralHost = {
+      nodeType: 1,
+      tagName: 'DIV',
+      id: 'admiral-host',
+      className: '',
+      isConnected: true,
+      parentElement: bodyEl,
+      textContent: '',
+      style: { setProperty() {} },
+      getAttribute: () => null,
+      closest: () => null,
+      getBoundingClientRect: () => ({ width: 800, height: 600 }),
+      querySelectorAll: () => [],
+      remove() { hostRemoved = true; this.isConnected = false; }
+    };
+    const closedShadow = {
+      nodeType: 11,
+      host: admiralHost,
+      querySelectorAll: () => []
+    };
+    const pEl = {
+      nodeType: 1,
+      tagName: 'P',
+      id: '',
+      className: '',
+      isConnected: true,
+      parentElement: null,
+      getRootNode: () => closedShadow,
+      textContent: "Please disable your ad\u200bblocker so you don't miss any of the good bits!",
+      innerText: "Please disable your ad\u200bblocker so you don't miss any of the good bits!",
+      getAttribute: () => null,
+      closest: () => null,
+      querySelectorAll: () => []
+    };
+    const textNode = {
+      nodeType: 3,
+      parentElement: pEl,
+      data: pEl.textContent
+    };
+    pEl._textNodes = [textNode];
+    closedShadow._textNodes = [textNode];
+    closedShadow.querySelectorAll = () => [pEl];
+
+    globalThis.chrome.dom = {
+      openOrClosedShadowRoot: (el) => (el === admiralHost ? closedShadow : null)
+    };
+    globalThis.getComputedStyle = (el) => {
+      if (el === admiralHost) return { position: 'fixed', zIndex: '999999', display: 'block' };
+      return { position: 'static', zIndex: 'auto', display: 'block', overflow: 'visible', overflowY: 'visible', filter: 'none' };
+    };
+    globalThis.__wbCleanerLoaded = false;
+    globalThis.location = { hostname: 'www.news.com.au' };
+    globalThis.window = { top: null, addEventListener() {} };
+    globalThis.window.top = globalThis.window;
+    globalThis.document = {
+      readyState: 'complete',
+      body: bodyEl,
+      head: docEl,
+      documentElement: docEl,
+      addEventListener() {},
+      dispatchEvent() {},
+      createElement: () => ({ setAttribute() {}, textContent: '' }),
+      querySelectorAll: () => [],
+      createTreeWalker(root, _what, filter) {
+        const list = root._textNodes || [];
+        let i = 0;
+        return {
+          nextNode() {
+            while (i < list.length) {
+              const n = list[i++];
+              if (!filter || filter.acceptNode(n) === 1) return n;
+            }
+            return null;
+          }
+        };
+      }
+    };
+
+    await localStore.set({ settings: WB.sanitizeSettings({ enabled: true }) });
+    load('content/cleaner.js');
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    assert(typeof moCallback === 'function', 'MutationObserver registered in Shadow DOM test');
+    moCallback([{ type: 'childList', addedNodes: [admiralHost] }]);
+    const flushTimers = scheduledTimers.filter((t) => !t.cleared && t.ms === 60);
+    assertEq(flushTimers.length, 1, 'scheduled 60ms flush for added shadow host');
+    flushTimers[0].fn();
+
+    assert(observedTargets.includes(closedShadow), 'attached MutationObserver to closed shadow root');
+    assertEq(hostRemoved, true, 'removed overlay shadow host via cross-boundary findContainer + zero-width strip');
+
+    const reportTimers = scheduledTimers.filter((t) => !t.cleared && t.ms === 400);
+    assertEq(reportTimers.length, 1, 'scheduled wb:removed report');
+    reportTimers[0].fn();
+    const removedMsgs = sentMsgs.filter((m) => m.type === 'wb:removed');
+    assertEq(removedMsgs.length, 1, 'sent wb:removed message for shadow DOM wall');
+    assertEq(removedMsgs[0].items[0].kind, 'wall', 'classified large shadow DOM modal as wall');
+
+    globalThis.window = oldWin;
+    globalThis.document = oldDoc;
+    globalThis.location = oldLoc;
+    globalThis.CustomEvent = oldCE;
+    globalThis.MutationObserver = oldMO;
+    globalThis.NodeFilter = oldNF;
+    globalThis.getComputedStyle = oldGCS;
+    globalThis.innerWidth = oldIW;
+    globalThis.innerHeight = oldIH;
+    globalThis.setTimeout = oldSetTimeout;
+    globalThis.clearTimeout = oldClearTimeout;
+    globalThis.chrome.dom = oldDom;
     globalThis.chrome.runtime.sendMessage = oldSend;
   }
 

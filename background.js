@@ -58,6 +58,7 @@ async function syncScripts() {
     matches: ['<all_urls>'],
     runAt: 'document_start',
     allFrames: true,
+    matchOriginAsFallback: true,
     persistAcrossSessions: true
   };
   if (excludeMatches.length) common.excludeMatches = excludeMatches;

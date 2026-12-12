@@ -25,7 +25,8 @@
   let observer = null;
   const handled = new WeakSet();
 
-  const norm = (t) => String(t).toLowerCase().replace(/[‘’ʼ]/g, "'").replace(/\s+/g, ' ');
+  const stripInvisible = (t) => String(t).replace(/[\u200b-\u200f\u00ad\ufeff]/g, '');
+  const norm = (t) => stripInvisible(t).toLowerCase().replace(/[‘’ʼ]/g, "'").replace(/\s+/g, ' ');
 
   /* ---------- messaging ---------- */
   function send(msg) {
@@ -102,11 +103,43 @@
     const name = (el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : '');
     return OVERLAY_NAME_RE.test(name);
   }
-  // Climb from the matching text to the outermost overlay-like wrapper.
+  const parentOf = (n) => n.parentElement || (n.getRootNode && n.getRootNode().host) || null;
+  function getShadowRoot(el) {
+    if (!el || el.nodeType !== 1) return null;
+    try {
+      if (typeof chrome !== 'undefined' && chrome.dom && typeof chrome.dom.openOrClosedShadowRoot === 'function') {
+        return chrome.dom.openOrClosedShadowRoot(el);
+      }
+    } catch (_) { /* ignore */ }
+    return el.shadowRoot || null;
+  }
+  let observedShadows = new WeakSet();
+  const shadowRoots = new Set();
+  function activeShadowRoots() {
+    for (const sr of shadowRoots) {
+      if (!sr.host || !sr.host.isConnected) shadowRoots.delete(sr);
+    }
+    return shadowRoots;
+  }
+  function observeShadow(sr) {
+    if (!sr || !observer || observedShadows.has(sr)) return;
+    observedShadows.add(sr);
+    shadowRoots.add(sr);
+    observer.observe(sr, {
+      childList: true, subtree: true, characterData: true,
+      attributes: true, attributeFilter: ['style', 'class']
+    });
+  }
+  function queryShallow(root) {
+    if (!root || typeof root.querySelectorAll !== 'function') return [];
+    try { return [...root.querySelectorAll(':scope > *, :scope > * > *')]; }
+    catch (_) { return []; }
+  }
+  // Climb from the matching text to the outermost overlay-like wrapper (across shadow boundaries).
   function findContainer(el) {
     let best = null;
-    for (let cur = el, depth = 0; cur && depth < 30; cur = cur.parentElement, depth++) {
-      if (cur === document.body || cur === document.documentElement) break;
+    for (let cur = el, depth = 0; cur && depth < 30; cur = parentOf(cur), depth++) {
+      if (cur.nodeType !== 1 || cur === document.body || cur === document.documentElement) break;
       if ((cur.textContent || '').length > 4000) break;
       if (isOverlayLike(cur)) best = cur;
     }
@@ -136,15 +169,16 @@
 
   /* ---------- scanning ---------- */
   const TRIGGER_RE = /ad.?block|blocker|dns/i;
-  function candidatesIn(root) {
+  function candidatesIn(root, depth = 0, seen = new Set()) {
     const out = [];
+    if (!root || depth > 10) return out;
     const check = (textNode) => {
       const p = textNode.parentElement;
       if (!p || handled.has(p) || p.closest('script,style,noscript,template,textarea,[contenteditable],[data-wb-ui]')) return;
       let k = matchKeyword(textNode.data);
       let el = p;
       // Phrase split across tags, e.g. "AdBlock <b>Detected</b>" or hidden decoy spans: test visible text on small ancestors.
-      if (!k && TRIGGER_RE.test(textNode.data)) {
+      if (!k && TRIGGER_RE.test(stripInvisible(textNode.data))) {
         for (let a = p, i = 0; a && i < 4 && !k; a = a.parentElement, i++) {
           if (a === document.body || a === document.documentElement) break;
           if ((a.textContent || '').length > 800) break;
@@ -155,11 +189,22 @@
       if (k) out.push([el, k]);
     };
     if (root.nodeType === 3) { if (root.data.length > 5) check(root); return out; }
-    if (root.nodeType !== 1) return out;
+    if (root.nodeType !== 1 && root.nodeType !== 11) return out;
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
       acceptNode: (n) => (n.data.length > 5 ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP)
     });
     for (let n; (n = walker.nextNode());) check(n);
+    if (typeof root.querySelectorAll === 'function') {
+      const hosts = root.nodeType === 1 ? [root, ...root.querySelectorAll('*')] : [...root.querySelectorAll('*')];
+      for (const host of hosts) {
+        if (handled.has(host) || isOurs(host)) continue;
+        const sr = getShadowRoot(host);
+        if (!sr || seen.has(sr)) continue;
+        seen.add(sr);
+        observeShadow(sr);
+        out.push(...candidatesIn(sr, depth + 1, seen));
+      }
+    }
     return out;
   }
 
@@ -178,10 +223,13 @@
   }
 
   function applyCustomRules() {
+    const roots = [document, ...activeShadowRoots()];
     for (const sel of WB.rulesFor(HOST, S.customRules)) {
-      let list;
-      try { list = document.querySelectorAll(sel); } catch (_) { continue; }
-      list.forEach((el) => { if (kill(el, 'rule', sel)) wallFound = true; });
+      for (const r of roots) {
+        let list;
+        try { list = r.querySelectorAll(sel); } catch (_) { continue; }
+        list.forEach((el) => { if (kill(el, 'rule', sel)) wallFound = true; });
+      }
     }
   }
 
@@ -189,7 +237,7 @@
   function sweepBackdrops(aggressive) {
     if (!document.body) return;
     const vw = innerWidth, vh = innerHeight;
-    const els = document.body.querySelectorAll(':scope > *, :scope > * > *');
+    const els = [document.body, ...activeShadowRoots()].flatMap(queryShallow);
     for (const el of els) {
       if (handled.has(el) || isOurs(el) || /^(SCRIPT|STYLE|LINK|META|NOSCRIPT)$/.test(el.tagName)) continue;
       const cs = getComputedStyle(el);
@@ -229,7 +277,8 @@
     }
     if (m.removeBlur) {
       const els = [document.documentElement, document.body,
-        ...document.body.querySelectorAll(':scope > *, :scope > * > *')];
+        ...queryShallow(document.body),
+        ...[...activeShadowRoots()].flatMap(queryShallow)];
       for (const el of els) {
         if (isOurs(el)) continue;
         const cs = getComputedStyle(el);
@@ -302,6 +351,8 @@
   }
   function stop() {
     if (observer) { observer.disconnect(); observer = null; }
+    observedShadows = new WeakSet();
+    shadowRoots.clear();
     timers.forEach(clearTimeout); timers = [];
   }
 
