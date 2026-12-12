@@ -46,19 +46,21 @@ function render() {
     const input = document.createElement('input');
     input.type = 'checkbox';
     input.checked = !!settings.modules[m.key];
-    input.addEventListener('change', () => save((s) => { s.modules[m.key] = input.checked; }, m.layer === 'Page'));
+    input.addEventListener('change', () => updateSettings({ op: 'setModule', key: m.key, value: input.checked }, m.layer === 'Page'));
     sw.append(input, document.createElement('span'));
     row.append(name, sw);
     list.appendChild(row);
   }
 }
 
-async function save(mutate, needsReload = true) {
-  const { settings: raw } = await chrome.storage.local.get('settings');
-  const s = WB.mergeSettings(raw);
-  mutate(s);
-  await chrome.storage.local.set({ settings: s });
-  settings = s;
+async function updateSettings(payload, needsReload = true) {
+  const res = await chrome.runtime.sendMessage({ type: 'wb:updateSettings', ...payload });
+  if (!res || !res.ok) {
+    flash((res && res.error) || 'Could not update settings.');
+    render();
+    return;
+  }
+  settings = res.settings;
   render();
   if (needsReload && host) $('reloadHint').hidden = false;
 }
@@ -79,12 +81,8 @@ async function sendToTab(msg) {
   }
 }
 
-$('masterToggle').addEventListener('change', (e) => save((s) => { s.enabled = e.target.checked; }));
-$('siteToggle').addEventListener('change', (e) => save((s) => {
-  const h = WB.normalizeHost(host);
-  s.disabledSites = s.disabledSites.filter((x) => !WB.hostMatches(h, [x]));
-  if (!e.target.checked) s.disabledSites.push(h);
-}));
+$('masterToggle').addEventListener('change', (e) => updateSettings({ op: 'setEnabled', value: e.target.checked }));
+$('siteToggle').addEventListener('change', (e) => updateSettings({ op: 'setSiteEnabled', host, enabled: e.target.checked }));
 
 $('btnClean').addEventListener('click', async () => {
   try {

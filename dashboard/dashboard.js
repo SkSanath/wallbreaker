@@ -42,14 +42,16 @@ async function load() {
   render();
 }
 
-async function save(mutate, msg) {
-  const { settings: raw } = await chrome.storage.local.get('settings');
-  const s = WB.mergeSettings(raw);
-  mutate(s);
-  await chrome.storage.local.set({ settings: s });
-  S = s;
+async function updateSettings(payload, msg) {
+  const res = await chrome.runtime.sendMessage({ type: 'wb:updateSettings', ...payload });
+  if (!res || !res.ok) {
+    toast((res && res.error) || 'Failed to update settings');
+    return false;
+  }
+  S = res.settings;
   render();
   if (msg) toast(msg);
+  return true;
 }
 
 /* ---------- renderers ---------- */
@@ -58,8 +60,8 @@ function render() {
   renderModules();
   renderKeywords();
   renderRules();
-  renderChipList('siteList', 'siteEmpty', S.disabledSites, (v) => save((s) => { s.disabledSites = s.disabledSites.filter((x) => x !== v); }, `Re-enabled on ${v}`));
-  renderChipList('hostList', 'hostEmpty', S.extraAdHosts, (v) => save((s) => { s.extraAdHosts = s.extraAdHosts.filter((x) => x !== v); }, 'Host removed'));
+  renderChipList('siteList', 'siteEmpty', S.disabledSites, (v) => updateSettings({ op: 'removeDisabledSite', host: v }, `Re-enabled on ${v}`));
+  renderChipList('hostList', 'hostEmpty', S.extraAdHosts, (v) => updateSettings({ op: 'removeExtraHost', host: v }, 'Host removed'));
   renderLog();
 }
 
@@ -67,11 +69,11 @@ function renderOverview() {
   $('masterToggle').checked = S.enabled;
   $('masterLabel').textContent = S.enabled ? 'On everywhere' : 'Paused';
   $('showBadge').checked = S.showBadge;
-  const sites = Object.entries(stats.sites || {});
+  const sites = Object.entries(WB.isPlainObject(stats.sites) ? stats.sites : {});
   $('tRemoved').textContent = (stats.removed || 0).toLocaleString();
   $('tSpoofed').textContent = (stats.spoofed || 0).toLocaleString();
   $('tSites').textContent = sites.length.toLocaleString();
-  $('tRules').textContent = Object.values(S.customRules).reduce((n, l) => n + l.length, 0);
+  $('tRules').textContent = Object.values(S.customRules).reduce((n, l) => n + (Array.isArray(l) ? l.length : 0), 0);
 
   const body = $('topSites').tBodies[0];
   body.textContent = '';
@@ -86,10 +88,7 @@ function renderOverview() {
       el('td', { class: 'num' }, el('button', {
         class: 'ghost',
         textContent: disabled ? 'Enable' : 'Disable',
-        onclick: () => save((s) => {
-          if (disabled) s.disabledSites = s.disabledSites.filter((x) => !WB.hostMatches(host, [x]));
-          else s.disabledSites.push(WB.normalizeHost(host) || host);
-        }, disabled ? `Enabled on ${host}` : `Disabled on ${host}`)
+        onclick: () => updateSettings({ op: 'setSiteEnabled', host, enabled: disabled }, disabled ? `Enabled on ${host}` : `Disabled on ${host}`)
       }))
     ));
   }
@@ -102,7 +101,7 @@ function renderModules() {
   grid.textContent = '';
   for (const m of WB.MODULES) {
     const input = el('input', { type: 'checkbox', checked: !!S.modules[m.key] });
-    input.addEventListener('change', () => save((s) => { s.modules[m.key] = input.checked; },
+    input.addEventListener('change', () => updateSettings({ op: 'setModule', key: m.key, value: input.checked },
       `${m.label} ${input.checked ? 'enabled' : 'disabled'}`));
     grid.append(el('label', { class: 'module' + (S.modules[m.key] ? ' on' : '') },
       el('div', {},
@@ -118,24 +117,23 @@ function renderKeywords() {
   list.textContent = '';
   for (const k of S.keywords) {
     list.append(el('span', { class: 'chip' }, k,
-      el('button', { title: 'Remove', textContent: '×', onclick: () => save((s) => { s.keywords = s.keywords.filter((x) => x !== k); }) })));
+      el('button', { title: 'Remove', textContent: '×', onclick: () => updateSettings({ op: 'removeKeyword', keyword: k }) })));
   }
 }
 
 function renderRules() {
   const wrap = $('ruleList');
   wrap.textContent = '';
-  const hosts = Object.keys(S.customRules).filter((h) => S.customRules[h].length).sort();
+  const hosts = Object.keys(S.customRules)
+    .filter((h) => WB.isSafeKey(h) && WB.hasOwn(S.customRules, h) && Array.isArray(S.customRules[h]) && S.customRules[h].length)
+    .sort();
   for (const h of hosts) {
     const group = el('div', { class: 'rule-group' }, el('h4', {}, h === '*' ? 'All sites (*)' : h));
     for (const sel of S.customRules[h]) {
       group.append(el('div', { class: 'rule' }, el('code', {}, sel),
         el('button', {
           class: 'ghost', textContent: 'Delete',
-          onclick: () => save((s) => {
-            s.customRules[h] = (s.customRules[h] || []).filter((x) => x !== sel);
-            if (!s.customRules[h].length) delete s.customRules[h];
-          }, 'Rule deleted')
+          onclick: () => updateSettings({ op: 'removeRule', host: h, selector: sel }, 'Rule deleted')
         })));
     }
     wrap.append(group);
@@ -154,16 +152,17 @@ function renderChipList(listId, emptyId, items, onRemove) {
 
 function renderLog() {
   const q = $('logFilter').value.trim().toLowerCase();
-  const rows = log.filter((e) => !q || e.host.includes(q));
+  const rows = (Array.isArray(log) ? log : [])
+    .filter((e) => WB.isPlainObject(e) && (!q || String(e.host || '').toLowerCase().includes(q)));
   const body = $('logTable').tBodies[0];
   body.textContent = '';
   for (const e of rows.slice(0, 200)) {
     const label = e.type === 'removed' ? `Removed ${e.kind}` : `Fooled ${e.kind} check`;
     body.append(el('tr', {},
       el('td', {}, new Date(e.t).toLocaleTimeString()),
-      el('td', {}, e.host),
+      el('td', {}, String(e.host || '')),
       el('td', {}, el('span', { class: 'badge ' + e.type, textContent: label })),
-      el('td', { class: 'detail' }, e.detail || '')
+      el('td', { class: 'detail' }, String(e.detail || ''))
     ));
   }
   $('logTable').hidden = !rows.length;
@@ -171,18 +170,18 @@ function renderLog() {
 }
 
 /* ---------- events ---------- */
-$('masterToggle').addEventListener('change', (e) => save((s) => { s.enabled = e.target.checked; },
+$('masterToggle').addEventListener('change', (e) => updateSettings({ op: 'setEnabled', value: e.target.checked },
   e.target.checked ? 'Protection enabled' : 'Protection paused'));
-$('showBadge').addEventListener('change', (e) => save((s) => { s.showBadge = e.target.checked; }));
+$('showBadge').addEventListener('change', (e) => updateSettings({ op: 'setShowBadge', value: e.target.checked }));
 
 $('kwForm').addEventListener('submit', (e) => {
   e.preventDefault();
   const v = $('kwInput').value.trim().toLowerCase().replace(/\s+/g, ' ');
   if (v.length < 4) return toast('Keyword is too short');
   $('kwInput').value = '';
-  save((s) => { if (!s.keywords.includes(v)) s.keywords.push(v); }, 'Keyword added');
+  updateSettings({ op: 'addKeyword', keyword: v }, 'Keyword added');
 });
-$('kwReset').addEventListener('click', () => save((s) => { s.keywords = WB.clone(WB.DEFAULTS.keywords); }, 'Default keywords restored'));
+$('kwReset').addEventListener('click', () => updateSettings({ op: 'resetKeywords' }, 'Default keywords restored'));
 
 $('ruleForm').addEventListener('submit', (e) => {
   e.preventDefault();
@@ -195,10 +194,7 @@ $('ruleForm').addEventListener('submit', (e) => {
   if (!sel) return showError('ruleError', 'Enter a CSS selector.');
   showError('ruleError', '');
   $('ruleSel').value = '';
-  save((s) => {
-    const l = s.customRules[host] || (s.customRules[host] = []);
-    if (!l.includes(sel)) l.push(sel);
-  }, 'Rule added');
+  updateSettings({ op: 'addRule', host, selector: sel }, 'Rule added');
 });
 
 $('siteForm').addEventListener('submit', (e) => {
@@ -207,7 +203,7 @@ $('siteForm').addEventListener('submit', (e) => {
   if (!h) return showError('siteError', 'Enter a valid domain, e.g. example.com');
   showError('siteError', '');
   $('siteInput').value = '';
-  save((s) => { if (!s.disabledSites.includes(h)) s.disabledSites.push(h); }, `Disabled on ${h}`);
+  updateSettings({ op: 'setSiteEnabled', host: h, enabled: false }, `Disabled on ${h}`);
 });
 
 $('hostForm').addEventListener('submit', (e) => {
@@ -216,15 +212,20 @@ $('hostForm').addEventListener('submit', (e) => {
   if (!h) return showError('hostError', 'Enter a valid domain, e.g. ads.example.com');
   showError('hostError', '');
   $('hostInput').value = '';
-  save((s) => { if (!s.extraAdHosts.includes(h)) s.extraAdHosts.push(h); }, 'Ad host added');
+  updateSettings({ op: 'addExtraHost', host: h }, 'Ad host added');
 });
 
 $('logFilter').addEventListener('input', renderLog);
-$('btnClearLog').addEventListener('click', async () => { await chrome.storage.local.set({ log: [] }); log = []; renderLog(); toast('Log cleared'); });
+$('btnClearLog').addEventListener('click', async () => {
+  const res = await chrome.runtime.sendMessage({ type: 'wb:clearLog' });
+  if (!res || !res.ok) return toast('Failed to clear log');
+  log = []; renderLog(); toast('Log cleared');
+});
 $('btnClearStats').addEventListener('click', async () => {
   if (!confirm('Reset all statistics?')) return;
+  const res = await chrome.runtime.sendMessage({ type: 'wb:clearStats' });
+  if (!res || !res.ok) return toast('Failed to reset statistics');
   stats = { removed: 0, spoofed: 0, sites: {} };
-  await chrome.storage.local.set({ stats });
   renderOverview(); toast('Statistics reset');
 });
 
@@ -234,26 +235,33 @@ $('btnExport').addEventListener('click', () => {
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 });
+const isValidSelector = (sel) => {
+  try { document.createDocumentFragment().querySelector(sel); return true; }
+  catch (_) { return false; }
+};
 $('importFile').addEventListener('change', async (e) => {
   const file = e.target.files[0];
   e.target.value = '';
   if (!file) return;
   try {
     const data = JSON.parse(await file.text());
-    const incoming = data && data.settings ? data.settings : data;
-    if (!incoming || typeof incoming !== 'object') throw new Error('bad file');
-    const s = WB.mergeSettings(incoming);
-    s.disabledSites = s.disabledSites.map(WB.normalizeHost).filter(Boolean);
-    await chrome.storage.local.set({ settings: s });
-    S = s; render();
-    $('backupMsg').textContent = 'Settings imported.';
+    const incoming = WB.isPlainObject(data) && WB.hasOwn(data, 'settings') ? data.settings : data;
+    if (!WB.isPlainObject(incoming)) throw new Error('bad file');
+    const { settings: sanitized, skipped } = WB.sanitizeSettingsWithReport(incoming, { validateSelector: isValidSelector });
+    const res = await chrome.runtime.sendMessage({ type: 'wb:updateSettings', op: 'replaceSettings', settings: sanitized });
+    if (!res || !res.ok) throw new Error((res && res.error) || 'save failed');
+    S = res.settings; render();
+    $('backupMsg').textContent = skipped
+      ? `Settings imported (${skipped} invalid or unsafe entry/entries skipped).`
+      : 'Settings imported.';
   } catch (_) {
     $('backupMsg').textContent = 'Could not read that file. Choose a Wallbreaker settings export (.json).';
   }
 });
 $('btnReset').addEventListener('click', async () => {
   if (!confirm('Reset all settings, rules, statistics and the log? This cannot be undone.')) return;
-  await chrome.storage.local.set({ settings: WB.mergeSettings(null), stats: { removed: 0, spoofed: 0, sites: {} }, log: [] });
+  const res = await chrome.runtime.sendMessage({ type: 'wb:resetAll' });
+  if (!res || !res.ok) { $('backupMsg').textContent = 'Could not reset settings.'; return; }
   await load();
   $('backupMsg').textContent = 'Everything was reset to defaults.';
 });

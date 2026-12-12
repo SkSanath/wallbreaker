@@ -37,6 +37,9 @@
       'disable your ad-blocker',
       'disable adblock',
       'disable ad blocker',
+      'disable the adblock',
+      'disable the ad blocker',
+      'disable the ad-blocker',
       'turn off your ad blocker',
       'turn off adblock',
       'please disable it and refresh',
@@ -44,7 +47,9 @@
       "we've detected an ad blocker",
       'whitelist our website',
       'whitelist this site',
-      'please allow ads'
+      'please allow ads',
+      'allow ads on',
+      'ad blocker in your browser'
     ],
     // host -> [css selectors] ; "*" applies everywhere
     customRules: {},
@@ -72,7 +77,17 @@
       desc: 'Removes any large full-screen overlay even without a keyword match. May remove legitimate pop-ups.' }
   ];
 
+  const SPOOF_KINDS = ['fetch', 'xhr', 'script', 'img', 'iframe'];
+  const REMOVED_KINDS = ['wall', 'toast', 'rule', 'backdrop', 'aggressive', 'picked'];
+  const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+  const MAX_KEYWORDS = 500;
+  const MAX_KEYWORD_LEN = 200;
+  const MAX_SELECTOR_LEN = 500;
+
   const clone = (o) => JSON.parse(JSON.stringify(o));
+  const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+  const isPlainObject = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+  const isSafeKey = (k) => typeof k === 'string' && k.length > 0 && !FORBIDDEN_KEYS.has(k);
 
   function normalizeHost(input) {
     let h = String(input || '').trim().toLowerCase();
@@ -83,26 +98,142 @@
 
   function hostMatches(host, list) {
     host = String(host || '').toLowerCase().replace(/^www\./, '');
-    return (list || []).some((s) => s && (host === s || host.endsWith('.' + s)));
+    if (!host || !Array.isArray(list)) return false;
+    return list.some((s) => typeof s === 'string' && s && (host === s || host.endsWith('.' + s)));
   }
 
-  function mergeSettings(stored) {
-    const s = Object.assign(clone(DEFAULTS), stored || {});
-    s.modules = Object.assign(clone(DEFAULTS.modules), (stored && stored.modules) || {});
-    if (!Array.isArray(s.disabledSites)) s.disabledSites = [];
-    if (!Array.isArray(s.keywords)) s.keywords = clone(DEFAULTS.keywords);
-    if (!Array.isArray(s.extraAdHosts)) s.extraAdHosts = [];
-    if (!s.customRules || typeof s.customRules !== 'object') s.customRules = {};
-    return s;
-  }
-
-  function rulesFor(host, rules) {
+  function sanitizeHostList(list, reportSkip) {
     const out = [];
-    for (const key of Object.keys(rules || {})) {
-      if (key === '*' || hostMatches(host, [key])) out.push(...(rules[key] || []));
+    const seen = new Set();
+    for (const item of list) {
+      const h = typeof item === 'string' ? normalizeHost(item) : '';
+      if (!h) { if (reportSkip) reportSkip(); continue; }
+      if (!seen.has(h)) { seen.add(h); out.push(h); }
     }
     return out;
   }
 
-  g.WB = { DEFAULTS, MODULES, clone, normalizeHost, hostMatches, mergeSettings, rulesFor };
+  function sanitizeSettingsWithReport(stored, opts) {
+    let skipped = 0;
+    const skip = () => { skipped++; };
+    const src = isPlainObject(stored) ? stored : {};
+    const s = clone(DEFAULTS);
+
+    if (hasOwn(src, 'enabled')) {
+      if (typeof src.enabled === 'boolean') s.enabled = src.enabled;
+      else skip();
+    }
+    if (hasOwn(src, 'showBadge')) {
+      if (typeof src.showBadge === 'boolean') s.showBadge = src.showBadge;
+      else skip();
+    }
+
+    if (hasOwn(src, 'modules')) {
+      if (isPlainObject(src.modules)) {
+        for (const k of Object.keys(src.modules)) {
+          if (hasOwn(DEFAULTS.modules, k) && typeof src.modules[k] === 'boolean') {
+            s.modules[k] = src.modules[k];
+          } else {
+            skip();
+          }
+        }
+      } else {
+        skip();
+      }
+    }
+
+    if (hasOwn(src, 'disabledSites')) {
+      s.disabledSites = Array.isArray(src.disabledSites)
+        ? sanitizeHostList(src.disabledSites, skip)
+        : (skip(), []);
+    }
+
+    if (hasOwn(src, 'extraAdHosts')) {
+      s.extraAdHosts = Array.isArray(src.extraAdHosts)
+        ? sanitizeHostList(src.extraAdHosts, skip)
+        : (skip(), []);
+    }
+
+    if (hasOwn(src, 'keywords')) {
+      if (Array.isArray(src.keywords)) {
+        const out = [];
+        const seen = new Set();
+        for (const raw of src.keywords) {
+          if (typeof raw !== 'string') { skip(); continue; }
+          const kw = raw.trim().toLowerCase().replace(/\s+/g, ' ');
+          if (kw.length < 4 || kw.length > MAX_KEYWORD_LEN || out.length >= MAX_KEYWORDS) { skip(); continue; }
+          if (!seen.has(kw)) { seen.add(kw); out.push(kw); }
+        }
+        s.keywords = out;
+      } else {
+        skip();
+      }
+    }
+
+    if (hasOwn(src, 'customRules')) {
+      if (isPlainObject(src.customRules)) {
+        const validateSel = opts && typeof opts.validateSelector === 'function' ? opts.validateSelector : null;
+        const rules = {};
+        for (const rawKey of Object.keys(src.customRules)) {
+          if (!isSafeKey(rawKey)) { skip(); continue; }
+          const key = rawKey === '*' ? '*' : normalizeHost(rawKey);
+          const list = src.customRules[rawKey];
+          if (!key || !Array.isArray(list)) { skip(); continue; }
+          const out = rules[key] || [];
+          for (const rawSel of list) {
+            if (typeof rawSel !== 'string') { skip(); continue; }
+            const sel = rawSel.trim();
+            if (!sel || sel.length > MAX_SELECTOR_LEN) { skip(); continue; }
+            if (validateSel && !validateSel(sel)) { skip(); continue; }
+            if (!out.includes(sel)) out.push(sel);
+          }
+          if (out.length) rules[key] = out;
+        }
+        s.customRules = rules;
+      } else {
+        skip();
+      }
+    }
+
+    return { settings: s, skipped };
+  }
+
+  function sanitizeSettings(stored, opts) {
+    return sanitizeSettingsWithReport(stored, opts).settings;
+  }
+
+  function mergeSettings(stored) {
+    return sanitizeSettings(stored);
+  }
+
+  function rulesFor(host, rules) {
+    if (!isPlainObject(rules)) return [];
+    const out = [];
+    for (const key of Object.keys(rules)) {
+      if (!isSafeKey(key) || !hasOwn(rules, key) || !Array.isArray(rules[key])) continue;
+      if (key === '*' || hostMatches(host, [key])) {
+        for (const sel of rules[key]) {
+          if (typeof sel === 'string' && sel) out.push(sel);
+        }
+      }
+    }
+    return out;
+  }
+
+  g.WB = {
+    DEFAULTS,
+    MODULES,
+    SPOOF_KINDS,
+    REMOVED_KINDS,
+    clone,
+    hasOwn,
+    isPlainObject,
+    isSafeKey,
+    normalizeHost,
+    hostMatches,
+    sanitizeSettingsWithReport,
+    sanitizeSettings,
+    mergeSettings,
+    rulesFor
+  };
 })(typeof globalThis !== 'undefined' ? globalThis : self);

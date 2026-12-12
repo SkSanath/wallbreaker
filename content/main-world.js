@@ -9,9 +9,16 @@
   let extraHosts = [];
   document.addEventListener(EVT_CFG, (e) => {
     try {
+      if (typeof e.detail !== 'string' || e.detail.length > 262144) return;
       const c = JSON.parse(e.detail);
-      Object.assign(cfg, c);
-      extraHosts = (c.extraAdHosts || []).map((h) => String(h).toLowerCase()).filter(Boolean);
+      if (!c || typeof c !== 'object' || Array.isArray(c)) return;
+      if (typeof c.active === 'boolean') cfg.active = c.active;
+      if (typeof c.stubLibraries === 'boolean') cfg.stubLibraries = c.stubLibraries;
+      if (typeof c.spoofNetwork === 'boolean') cfg.spoofNetwork = c.spoofNetwork;
+      if (typeof c.spoofBait === 'boolean') cfg.spoofBait = c.spoofBait;
+      extraHosts = Array.isArray(c.extraAdHosts)
+        ? c.extraAdHosts.filter((h) => typeof h === 'string').map((h) => h.toLowerCase()).filter(Boolean)
+        : [];
     } catch (_) { /* ignore */ }
   });
   const on = (k) => cfg.active && cfg[k];

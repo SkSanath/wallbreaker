@@ -9,7 +9,12 @@
   const WB = globalThis.WB;
   const EVT_CFG = 'wb:cfg:7f3a';
   const EVT_HIT = 'wb:hit:7f3a';
-  const HOST = location.hostname.toLowerCase().replace(/^www\./, '');
+  const SPOOF_KINDS = new Set(WB.SPOOF_KINDS);
+  const MAX_SPOOF_BATCH = 50;
+  const MAX_SPOOF_TOTAL = 300;
+  const MAX_REMOVED_BATCH = 50;
+  const rawHost = location.hostname.toLowerCase().replace(/^www\./, '');
+  const HOST = WB.isSafeKey(rawHost) ? rawHost : '';
   const IS_TOP = window === window.top;
 
   let S = WB.mergeSettings(null);
@@ -19,8 +24,11 @@
   let pageRemoved = 0;
   let observer = null;
   const handled = new WeakSet();
+  const killCounts = new WeakMap();
+  const MAX_KILL_RETRIES = 20;
 
-  const norm = (t) => String(t).toLowerCase().replace(/[‘’ʼ]/g, "'").replace(/\s+/g, ' ');
+  const stripInvisible = (t) => String(t).replace(/[\u200b-\u200f\u00ad\ufeff]/g, '');
+  const norm = (t) => stripInvisible(t).toLowerCase().replace(/[‘’ʼ]/g, "'").replace(/\s+/g, ' ');
 
   /* ---------- messaging ---------- */
   function send(msg) {
@@ -28,17 +36,26 @@
   }
   let removedQ = [], removedT = null;
   function reportRemoved(kind, label) {
-    removedQ.push({ kind, label });
+    if (removedQ.length >= MAX_REMOVED_BATCH) return;
+    removedQ.push({ kind, label: String(label || '').slice(0, 160) });
     if (!removedT) removedT = setTimeout(() => {
       removedT = null;
       const items = removedQ; removedQ = [];
       send({ type: 'wb:removed', host: HOST, items });
     }, 400);
   }
-  let spoofQ = [], spoofT = null;
+  let spoofQ = [], spoofT = null, spoofTotal = 0;
   document.addEventListener(EVT_HIT, (e) => {
-    if (!active) return;
-    try { spoofQ.push(JSON.parse(e.detail)); } catch (_) { return; }
+    if (!active || spoofTotal >= MAX_SPOOF_TOTAL || spoofQ.length >= MAX_SPOOF_BATCH) return;
+    if (typeof e.detail !== 'string' || e.detail.length > 2048) return;
+    let raw;
+    try { raw = JSON.parse(e.detail); } catch (_) { return; }
+    if (!WB.isPlainObject(raw) || !SPOOF_KINDS.has(raw.kind)) return;
+    spoofTotal++;
+    spoofQ.push({
+      kind: raw.kind,
+      url: typeof raw.url === 'string' ? raw.url.slice(0, 160) : ''
+    });
     if (!spoofT) spoofT = setTimeout(() => {
       spoofT = null;
       const items = spoofQ; spoofQ = [];
@@ -55,7 +72,7 @@
         stubLibraries: m.stubLibraries,
         spoofNetwork: m.spoofNetwork,
         spoofBait: m.spoofBait,
-        extraAdHosts: S.extraAdHosts
+        extraAdHosts: active && m.spoofNetwork ? S.extraAdHosts : []
       })
     }));
   }
@@ -88,11 +105,43 @@
     const name = (el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : '');
     return OVERLAY_NAME_RE.test(name);
   }
-  // Climb from the matching text to the outermost overlay-like wrapper.
+  const parentOf = (n) => n.parentElement || (n.getRootNode && n.getRootNode().host) || null;
+  function getShadowRoot(el) {
+    if (!el || el.nodeType !== 1) return null;
+    try {
+      if (typeof chrome !== 'undefined' && chrome.dom && typeof chrome.dom.openOrClosedShadowRoot === 'function') {
+        return chrome.dom.openOrClosedShadowRoot(el);
+      }
+    } catch (_) { /* ignore */ }
+    return el.shadowRoot || null;
+  }
+  let observedShadows = new WeakSet();
+  const shadowRoots = new Set();
+  function activeShadowRoots() {
+    for (const sr of shadowRoots) {
+      if (!sr.host || !sr.host.isConnected) shadowRoots.delete(sr);
+    }
+    return shadowRoots;
+  }
+  function observeShadow(sr) {
+    if (!sr || !observer || observedShadows.has(sr)) return;
+    observedShadows.add(sr);
+    shadowRoots.add(sr);
+    observer.observe(sr, {
+      childList: true, subtree: true, characterData: true,
+      attributes: true, attributeFilter: ['style', 'class']
+    });
+  }
+  function queryShallow(root) {
+    if (!root || typeof root.querySelectorAll !== 'function') return [];
+    try { return [...root.querySelectorAll(':scope > *, :scope > * > *')]; }
+    catch (_) { return []; }
+  }
+  // Climb from the matching text to the outermost overlay-like wrapper (across shadow boundaries).
   function findContainer(el) {
     let best = null;
-    for (let cur = el, depth = 0; cur && depth < 30; cur = cur.parentElement, depth++) {
-      if (cur === document.body || cur === document.documentElement) break;
+    for (let cur = el, depth = 0; cur && depth < 30; cur = parentOf(cur), depth++) {
+      if (cur.nodeType !== 1 || cur === document.body || cur === document.documentElement) break;
       if ((cur.textContent || '').length > 4000) break;
       if (isOverlayLike(cur)) best = cur;
     }
@@ -106,44 +155,72 @@
   const hasMedia = (el) => !!el.querySelector('video, canvas, iframe[src*="player"], iframe[allowfullscreen]');
   const isOurs = (el) => el.closest && el.closest('[data-wb-ui]');
 
-  function kill(el, kind, label) {
-    if (!el || handled.has(el) || isOurs(el) || el === document.body || el === document.documentElement) return false;
-    handled.add(el);
+  function isSuppressed(el) {
+    if (!el) return true;
     if (S.modules.softHide) {
+      return handled.has(el) && !!el.style && el.style.display === 'none' && el.style.visibility === 'hidden';
+    }
+    return (killCounts.get(el) || 0) >= MAX_KILL_RETRIES;
+  }
+
+  function kill(el, kind, label) {
+    if (!el || isSuppressed(el) || isOurs(el) || el === document.body || el === document.documentElement) return false;
+    const isSoft = S.modules.softHide;
+    const n = killCounts.get(el) || 0;
+    killCounts.set(el, n + 1);
+    const first = !handled.has(el);
+    handled.add(el);
+    if (isSoft) {
       el.style.setProperty('display', 'none', 'important');
       el.style.setProperty('visibility', 'hidden', 'important');
     } else {
       try { el.remove(); } catch (_) { el.style.setProperty('display', 'none', 'important'); }
     }
-    pageRemoved++;
-    reportRemoved(kind, label);
+    if (first) {
+      pageRemoved++;
+      reportRemoved(kind, label);
+    }
     return true;
   }
 
   /* ---------- scanning ---------- */
   const TRIGGER_RE = /ad.?block|blocker|dns/i;
-  function candidatesIn(root) {
+  function candidatesIn(root, depth = 0, seen = new Set()) {
     const out = [];
+    if (!root || depth > 10) return out;
     const check = (textNode) => {
       const p = textNode.parentElement;
-      if (!p || handled.has(p) || p.closest('script,style,noscript,template,textarea,[contenteditable],[data-wb-ui]')) return;
+      if (!p || isSuppressed(p) || p.closest('script,style,noscript,template,textarea,[contenteditable],[data-wb-ui]')) return;
       let k = matchKeyword(textNode.data);
       let el = p;
-      // Phrase split across tags, e.g. "AdBlock <b>Detected</b>": test small ancestors.
-      if (!k && TRIGGER_RE.test(textNode.data)) {
-        for (let a = p.parentElement, i = 0; a && i < 3 && !k; a = a.parentElement, i++) {
+      // Phrase split across tags, e.g. "AdBlock <b>Detected</b>" or hidden decoy spans: test visible text on small ancestors.
+      if (!k && TRIGGER_RE.test(stripInvisible(textNode.data))) {
+        for (let a = p, i = 0; a && i < 4 && !k; a = a.parentElement, i++) {
+          if (a === document.body || a === document.documentElement) break;
           if ((a.textContent || '').length > 800) break;
-          k = matchKeyword(a.textContent); el = a;
+          k = (a.innerText ? matchKeyword(a.innerText) : null) || matchKeyword(a.textContent || '');
+          el = a;
         }
       }
       if (k) out.push([el, k]);
     };
     if (root.nodeType === 3) { if (root.data.length > 5) check(root); return out; }
-    if (root.nodeType !== 1) return out;
+    if (root.nodeType !== 1 && root.nodeType !== 11) return out;
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
       acceptNode: (n) => (n.data.length > 5 ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP)
     });
     for (let n; (n = walker.nextNode());) check(n);
+    if (typeof root.querySelectorAll === 'function') {
+      const hosts = root.nodeType === 1 ? [root, ...root.querySelectorAll('*')] : [...root.querySelectorAll('*')];
+      for (const host of hosts) {
+        if (isSuppressed(host) || isOurs(host)) continue;
+        const sr = getShadowRoot(host);
+        if (!sr || seen.has(sr)) continue;
+        seen.add(sr);
+        observeShadow(sr);
+        out.push(...candidatesIn(sr, depth + 1, seen));
+      }
+    }
     return out;
   }
 
@@ -162,10 +239,13 @@
   }
 
   function applyCustomRules() {
+    const roots = [document, ...activeShadowRoots()];
     for (const sel of WB.rulesFor(HOST, S.customRules)) {
-      let list;
-      try { list = document.querySelectorAll(sel); } catch (_) { continue; }
-      list.forEach((el) => { if (kill(el, 'rule', sel)) wallFound = true; });
+      for (const r of roots) {
+        let list;
+        try { list = r.querySelectorAll(sel); } catch (_) { continue; }
+        list.forEach((el) => { if (kill(el, 'rule', sel)) wallFound = true; });
+      }
     }
   }
 
@@ -173,9 +253,9 @@
   function sweepBackdrops(aggressive) {
     if (!document.body) return;
     const vw = innerWidth, vh = innerHeight;
-    const els = document.body.querySelectorAll(':scope > *, :scope > * > *');
+    const els = [document.body, ...activeShadowRoots()].flatMap(queryShallow);
     for (const el of els) {
-      if (handled.has(el) || isOurs(el) || /^(SCRIPT|STYLE|LINK|META|NOSCRIPT)$/.test(el.tagName)) continue;
+      if (isSuppressed(el) || isOurs(el) || /^(SCRIPT|STYLE|LINK|META|NOSCRIPT)$/.test(el.tagName)) continue;
       const cs = getComputedStyle(el);
       if (cs.position !== 'fixed' && cs.position !== 'absolute') continue;
       if (cs.display === 'none') continue;
@@ -213,7 +293,8 @@
     }
     if (m.removeBlur) {
       const els = [document.documentElement, document.body,
-        ...document.body.querySelectorAll(':scope > *, :scope > * > *')];
+        ...queryShallow(document.body),
+        ...[...activeShadowRoots()].flatMap(queryShallow)];
       for (const el of els) {
         if (isOurs(el)) continue;
         const cs = getComputedStyle(el);
@@ -269,12 +350,13 @@
           });
         } else if (m.type === 'characterData') {
           if (m.target.parentNode) schedule(m.target.parentNode);
-        } else if (wallFound && (m.target === document.body || m.target === document.documentElement)) {
-          schedule(null);
+        } else if (m.type === 'attributes' && wallFound) {
+          if (m.target === document.body || m.target === document.documentElement) schedule(null);
+          else if (handled.has(m.target)) schedule(m.target);
         }
       }
     });
-    observer.observe(document.documentElement, {
+    observer.observe(document.documentElement || document, {
       childList: true, subtree: true, characterData: true,
       attributes: true, attributeFilter: ['style', 'class']
     });
@@ -286,6 +368,8 @@
   }
   function stop() {
     if (observer) { observer.disconnect(); observer = null; }
+    observedShadows = new WeakSet();
+    shadowRoots.clear();
     timers.forEach(clearTimeout); timers = [];
   }
 
@@ -312,11 +396,9 @@
     return parts.join(' > ');
   }
   async function saveRule(sel) {
-    const { settings } = await chrome.storage.local.get('settings');
-    const s = WB.mergeSettings(settings);
-    const list = s.customRules[HOST] || (s.customRules[HOST] = []);
-    if (!list.includes(sel)) list.push(sel);
-    await chrome.storage.local.set({ settings: s });
+    const res = await chrome.runtime.sendMessage({ type: 'wb:addRule', selector: sel });
+    if (!res || res.ok !== true) throw new Error((res && res.error) || 'Failed to save rule');
+    return res;
   }
   function toast(text) {
     const t = document.createElement('div');
@@ -359,6 +441,7 @@
       const el = target;
       end();
       handled.delete(el);
+      killCounts.delete(el);
       kill(el, 'picked', sel);
       saveRule(sel).then(() => toast('Removed. Rule saved for ' + HOST + ': ' + sel), () => toast('Removed: ' + sel));
     };
